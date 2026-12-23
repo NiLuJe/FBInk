@@ -175,6 +175,40 @@ static inline __attribute__((const, always_inline, hot)) uint16_t
 	return (uint16_t) (((b >> 3U) << 11U) | ((g >> 2U) << 5U) | (r >> 3U));
 }
 
+#ifdef FBINK_FOR_LINUX
+// PocketBook B300 colour panels (Era Color: hwconfig 0x57a, libhwconfig device_700k3, colormask 3).
+// fb0 stays 8-bit, one byte per panel subpixel. A colour filter sits over the panel in diagonal
+// stripes, so each byte must hold ONE channel of the source pixel:
+//   channel = (x + y + 1) % 3   (0 = R, 1 = G, 2 = B), value & 0xF7
+// That is what libhwconfig's epdc_neon_convert_gray_x12_4x4 does for rotation 0 (12x32 table at
+// .bss 0x3ebf0, period 12); verified on an Era Color with R/G/B/C/M/Y/W patches.
+// In this mode an FBInkPixel carries luma in byte 0 (gray8, so code that only knows grey still
+// gets something sane) and R, G, B in bytes 1..3. A pixel is treated as colour only when those
+// agree (byte 0 == luma(R,G,B)) and it isn't neutral; neutral pixels are written as plain grey.
+static bool pbCfa      = false;    // set by pb_sunxi_fb_fixup()
+static bool pbCfaDrawn = false;    // a colour pixel was written since the last refresh
+
+static inline __attribute__((always_inline)) uint8_t
+    pb_luma(uint8_t r, uint8_t g, uint8_t b)
+{
+	return (uint8_t) (((r * 77U) + (g * 150U) + (29U * b)) >> 8U);
+}
+
+static inline __attribute__((always_inline)) bool
+    pb_cfa_px(const FBInkPixel* restrict px)
+{
+	const uint8_t* c = (const uint8_t*) &px->p;
+	return pbCfa && !(c[1] == c[2] && c[2] == c[3]) && c[0] == pb_luma(c[1], c[2], c[3]);
+}
+
+static inline __attribute__((always_inline)) uint8_t
+    pb_cfa_value(const FBInkPixel* restrict px, size_t x, size_t y)
+{
+	const uint8_t* c = (const uint8_t*) &px->p;
+	return (uint8_t) (c[1U + (x + y + 1U) % 3U] & 0xF7u);
+}
+#endif
+
 #	ifdef FBINK_WITH_DRAW
 // Pack an FBInkPixel accordingly for the target pixel format
 static __attribute__((pure)) FBInkPixel
@@ -186,6 +220,14 @@ static __attribute__((pure)) FBInkPixel
 		case FBINK_PXFMT_Y8:
 			// NOTE: We inline stbi__compute_y to avoid needing to depend on FBINK_WITH_IMAGE
 			px.gray8 = (uint8_t) (((r * 77U) + (g * 150U) + (29U * b)) >> 8U);
+#		ifdef FBINK_FOR_LINUX
+			if (pbCfa) {
+				uint8_t* c = (uint8_t*) &px.p;
+				c[1]       = r;
+				c[2]       = g;
+				c[3]       = b;
+			}
+#		endif
 			break;
 		case FBINK_PXFMT_BGR565:
 			px.rgb565 = pack_bgr565(r, g, b);
@@ -223,6 +265,12 @@ static __attribute__((pure)) FBInkPixel
 		case FBINK_PXFMT_Y4:
 		case FBINK_PXFMT_Y8:
 			px.gray8 = v;
+#		ifdef FBINK_FOR_LINUX
+			if (pbCfa) {
+				uint8_t* c = (uint8_t*) &px.p;
+				c[1] = c[2] = c[3] = v;
+			}
+#		endif
 			break;
 		case FBINK_PXFMT_BGR565:
 		case FBINK_PXFMT_RGB565:
@@ -281,6 +329,13 @@ static inline __attribute__((always_inline, hot)) void
 	// calculate the pixel's byte offset inside the buffer
 	const size_t pix_offset = coords->x + (coords->y * fInfo.line_length);
 
+#	ifdef FBINK_FOR_LINUX
+	if (unlikely(pb_cfa_px(px))) {
+		*((unsigned char*) (fbPtr + pix_offset)) = pb_cfa_value(px, coords->x, coords->y);
+		pbCfaDrawn                               = true;
+		return;
+	}
+#	endif
 	// now this is about the same as 'fbp[pix_offset] = value'
 	*((unsigned char*) (fbPtr + pix_offset)) = px->gray8;
 }
@@ -884,6 +939,22 @@ static __attribute__((hot)) void
 		    const FBInkPixel* restrict px)
 {
 	// NOTE: fxpRotateRegion is never set at 8bpp :).
+#		ifdef FBINK_FOR_LINUX
+	if (pb_cfa_px(px)) {
+		for (size_t j = y; j < y + h; j++) {
+			uint8_t* p = fbPtr + (fInfo.line_length * j) + (x);
+			// The channel only depends on (x + y) % 3: fill the first 3 bytes, then copy forward.
+			for (size_t i = 0U; i < w && i < 3U; i++) {
+				p[i] = pb_cfa_value(px, x + i, j);
+			}
+			for (size_t i = 3U; i < w; i++) {
+				p[i] = p[i - 3U];
+			}
+		}
+		pbCfaDrawn = true;
+		return;
+	}
+#		endif
 	for (size_t j = y; j < y + h; j++) {
 		uint8_t* p = fbPtr + (fInfo.line_length * j) + (x);
 		memset(p, px->gray8, w);
@@ -3776,22 +3847,167 @@ int
 
 // And finally, dispatch the right refresh request for our HW...
 #ifdef FBINK_FOR_LINUX
-// NOP when we don't have an eInk screen ;).
-static int
-    refresh(int                     fbfd __attribute__((unused)),
-	    const struct mxcfb_rect region __attribute__((unused)),
-	    const FBInkConfig*      fbink_cfg __attribute__((unused)))
+// PocketBook B300 (sun8iw15, disp driver "v2.60-pocketbook", e.g. the Era Color).
+// fb0 claims 32bpp but is really 8-bit grey (line_length == xres), and the panel only
+// refreshes when asked through /dev/disp. pb_sunxi_fb_fixup() detects that at init and
+// opens pbSunxiDispFd; everywhere else it stays -1 and refresh() is the usual NOP.
+// The driver always scans out page 0 (the start of fb0), whatever yoffset says.
+// c.f. kernel-b300 drivers/video/fbdev/sunxi/dev_disp.c (disp_ioctl).
+#	define PB_SUNXI_DISP_EINK_UPDATE2 0x406U
+#	define PB_SUNXI_DISP_EINK_SYNC    0x40aU
+struct pb_sunxi_area
 {
+	unsigned int x_top;
+	unsigned int y_top;
+	unsigned int x_bottom;    // inclusive
+	unsigned int y_bottom;    // inclusive
+};
+struct pb_sunxi_eink_config
+{
+	struct pb_sunxi_area area;
+	int                  upd_mode;
+	bool                 is_HandWrite;
+};
+static int pbSunxiDispFd = -1;
+
+static int
+    pb_sunxi_wfm(const FBInkConfig* fbink_cfg)
+{
+	// Mode values from the driver's include.h (enum eink_update_mode).
+	switch (fbink_cfg->wfm_mode) {
+		case WFM_INIT:
+			return 0x01;
+		case WFM_DU:
+			return 0x02;
+		case WFM_GC16:
+			return 0x04;
+		case WFM_GC4:
+			return 0x08;
+		case WFM_A2:
+			return 0x10;
+		case WFM_A2IN:
+			return 0x18;
+		case WFM_GL16:
+			return 0x20;
+		case WFM_GU16:
+			return 0x84;
+		case WFM_CLEAR:
+			return 0x88;
+		case WFM_GCC16:
+			return 0xa0;
+		default:
+			// AUTO (or anything this driver has no equivalent for):
+			// full-fidelity GC16 when a flash was asked for, else let the driver pick (it uses GU16).
+			return fbink_cfg->is_flashing ? 0x04 : 0x00;
+	}
+}
+
+static int
+    refresh(int fbfd __attribute__((unused)), const struct mxcfb_rect region, const FBInkConfig* fbink_cfg)
+{
+	if (pbSunxiDispFd < 0 || region.width == 0U || region.height == 0U) {
+		// No eInk screen we know how to drive (or nothing to refresh).
+		return EXIT_SUCCESS;
+	}
+
+	struct pb_sunxi_eink_config cfg = {
+		.area = { .x_top    = region.left,
+			  .y_top    = region.top,
+			  .x_bottom = region.left + region.width - 1U,
+			  .y_bottom = region.top + region.height - 1U },
+		.upd_mode     = pb_sunxi_wfm(fbink_cfg),
+		.is_HandWrite = false,
+	};
+	// Colour content: the stock firmware (libhwconfig b300_update) refreshes it with
+	// EINK_GCC16_RECT_MODE (0x4a0). Only override AUTO, never a mode the caller picked.
+	if (pbCfaDrawn && (fbink_cfg->wfm_mode == WFM_AUTO || fbink_cfg->wfm_mode == WFM_GCC16)) {
+		cfg.upd_mode = 0x4a0;
+	}
+	pbCfaDrawn = false;
+	// The ioctl takes an array of 4 longs, the first one pointing to the config.
+	unsigned long arg[4] = { (unsigned long) &cfg, 0UL, 0UL, 0UL };
+	LOG("PB sunxi refresh: %u,%u %ux%u mode 0x%02x",
+	    region.left,
+	    region.top,
+	    region.width,
+	    region.height,
+	    (unsigned int) cfg.upd_mode);
+	if (ioctl(pbSunxiDispFd, PB_SUNXI_DISP_EINK_UPDATE2, arg) < 0) {
+		PFWARN("DISP_EINK_UPDATE2: %m");
+		return ERRCODE(EXIT_FAILURE);
+	}
+	if (fbink_cfg->is_flashing) {
+		// Full refreshes are rare and slow: wait for them, so callers don't stack updates on top of one.
+		if (ioctl(pbSunxiDispFd, PB_SUNXI_DISP_EINK_SYNC, 0) < 0) {
+			PFWARN("DISP_EINK_SYNC: %m");
+		}
+	}
 	return EXIT_SUCCESS;
 }
 
 static int
-    refresh_compat(int                     fbfd __attribute__((unused)),
-		   const struct mxcfb_rect region __attribute__((unused)),
-		   bool                    no_refresh __attribute__((unused)),
-		   const FBInkConfig*      fbink_cfg __attribute__((unused)))
+    refresh_compat(int fbfd, const struct mxcfb_rect region, bool no_refresh, const FBInkConfig* fbink_cfg)
 {
-	return EXIT_SUCCESS;
+	if (no_refresh) {
+		return EXIT_SUCCESS;
+	}
+	FBInkConfig cfg = { 0 };
+	if (fbink_cfg) {
+		cfg = *fbink_cfg;
+	}
+	return refresh(fbfd, region, &cfg);
+}
+
+static __attribute__((cold)) void
+    pb_sunxi_fb_fixup(void)
+{
+	// Only this driver reports 32bpp with one byte per pixel per line.
+	if (vInfo.bits_per_pixel != 32U || fInfo.line_length != vInfo.xres || access("/dev/disp", F_OK) != 0) {
+		return;
+	}
+	if (pbSunxiDispFd < 0) {
+		pbSunxiDispFd = open("/dev/disp", O_RDWR | O_CLOEXEC);
+		if (pbSunxiDispFd < 0) {
+			PFWARN("Found a PocketBook sunxi fb, but cannot open /dev/disp: %m");
+			return;
+		}
+	}
+	ELOG("PocketBook sunxi eInk: fb claims %ubpp with line_length == xres (%u), treating it as 8-bit grey",
+	     vInfo.bits_per_pixel,
+	     vInfo.xres);
+	vInfo.bits_per_pixel = 8U;
+	vInfo.grayscale      = 1U;
+	vInfo.xres_virtual   = fInfo.line_length;
+	vInfo.yres_virtual   = fInfo.smem_len / fInfo.line_length;
+	vInfo.red.offset     = 0U;
+	vInfo.red.length     = 8U;
+	vInfo.green.offset   = 0U;
+	vInfo.green.length   = 8U;
+	vInfo.blue.offset    = 0U;
+	vInfo.blue.length    = 8U;
+	vInfo.transp.offset  = 0U;
+	vInfo.transp.length  = 0U;
+	// The driver scans out page 0 no matter what, so make sure we draw there.
+	vInfo.xoffset = 0U;
+	vInfo.yoffset = 0U;
+
+	// Colour panel? FBINK_PB_COLOR=0/1 forces it; otherwise only the Era Color's hwconfig
+	// (0x57a -> libhwconfig device_700k3, colormask 3) is known to use the CFA layout above.
+	const char* force = getenv("FBINK_PB_COLOR");
+	if (force && *force) {
+		pbCfa = (*force != '0');
+	} else {
+		uint64_t hw = 0U;
+		FILE*    f  = fopen("/boot/hwconfig", "re");
+		if (f) {
+			if (fread(&hw, 1U, sizeof(hw), f) != sizeof(hw)) {
+				hw = 0U;
+			}
+			fclose(f);
+		}
+		pbCfa = (hw == 0x57aU);
+	}
+	ELOG("PocketBook sunxi eInk: colour (CFA) rendering %s", pbCfa ? "enabled" : "disabled");
 }
 #else
 
@@ -4899,6 +5115,10 @@ static __attribute__((cold)) int
 #ifdef FBINK_FOR_POCKETBOOK
 	// On PocketBook, fix the broken mess that the ioctls returns...
 	pocketbook_fix_fb_info();
+#endif
+#ifdef FBINK_FOR_LINUX
+	// Ditto for the PocketBook B300 sunxi driver, which a static LINUX build can drive without InkView.
+	pb_sunxi_fb_fixup();
 #endif
 #ifdef FBINK_FOR_KOBO
 	// Ditto on Sunxi...
@@ -10221,6 +10441,10 @@ int
 	// On PocketBook, fix the broken mess that the ioctls returns...
 	pocketbook_fix_fb_info();
 #endif
+#ifdef FBINK_FOR_LINUX
+	// Ditto for the PocketBook B300 sunxi driver, which a static LINUX build can drive without InkView.
+	pb_sunxi_fb_fixup();
+#endif
 
 	// We want to flag each trigger independently
 	if (old_bpp != vInfo.bits_per_pixel) {
@@ -11153,6 +11377,35 @@ static int
 	//       And since we can easily do so from here,
 	//       we also entirely avoid trying to plot off-screen pixels (on any sides).
 	FBInkPixel     pixel      = { 0U };
+#	ifdef FBINK_FOR_LINUX
+	if (pbCfa && deviceQuirks.pixelFormat == FBINK_PXFMT_Y8 && req_n >= 3) {
+		// PocketBook B300 colour panel: each fb byte takes ONE channel of the source pixel,
+		// picked by the colour filter layout (c.f., pb_cfa_value). Alpha blends per channel,
+		// since the byte already in the fb holds that same channel of the old pixel.
+		const bool blend = !fbink_cfg->ignore_alpha && img_has_alpha && req_n == 4;
+		for (unsigned short int j = img_y_off; j < max_height; j++) {
+			const size_t y = (size_t) (j + y_off);
+			uint8_t*     d = fbPtr + (y * fInfo.line_length) + (size_t) (img_x_off + x_off);
+			for (unsigned short int i = img_x_off; i < max_width; i++, d++) {
+				const unsigned char* src = data + ((size_t) j * (size_t) req_n * (size_t) w) +
+							   ((size_t) i * (size_t) req_n);
+				const size_t x = (size_t) (i + x_off);
+				uint8_t      v = (uint8_t) (src[(x + y + 1U) % 3U] ^ invert);
+				if (blend) {
+					const uint8_t a = src[3];
+					if (a == 0U) {
+						continue;
+					}
+					if (a != 0xFFu) {
+						v = (uint8_t) DIV255(((v * a) + (*d * (0xFFu - a))));
+					}
+				}
+				*d = (uint8_t) (v & 0xF7u);
+			}
+		}
+		pbCfaDrawn = true;
+	} else
+#	endif
 	if (deviceQuirks.pixelFormat == FBINK_PXFMT_Y4 || likely(deviceQuirks.pixelFormat == FBINK_PXFMT_Y8)) {
 		// 4bpp & 8bpp
 		if (!fbink_cfg->ignore_alpha && img_has_alpha) {
@@ -11893,7 +12146,12 @@ int
 			req_n = 1 + !fbink_cfg->ignore_alpha;
 			break;
 		case 8U:
+#	ifdef FBINK_FOR_LINUX
+			// Colour panel: keep RGB, draw_image maps it through the colour filter.
+			req_n = (pbCfa ? 3 : 1) + !fbink_cfg->ignore_alpha;
+#	else
 			req_n = 1 + !fbink_cfg->ignore_alpha;
+#	endif
 			break;
 		case 16U:
 			req_n = 3 + !fbink_cfg->ignore_alpha;
